@@ -47,6 +47,7 @@ class VersionChainVillager {
   EncryptWrapper? _encrypt;
   UserPrivateInfo? userPrivateInfo;
   bool _allowSendingToPublicServer = false;
+  bool _resuming = false;
 
   VersionChainVillager({
     required SendPort sendPort,
@@ -73,8 +74,26 @@ class VersionChainVillager {
 
   void _handleMessage(Message msg) async {
     switch(msg.cmd) {
+      case Command.resumeNetwork:
+        final attempt = msg.parameter as int;
+        if(_village == null || _resuming) {
+          _sendPort.send(Message(cmd: Command.networkResumed, parameter: (attempt, false), stats: msg.stats));
+          return;
+        }
+        _resuming = true;
+        try {
+          _nodes.clear();
+          await _village!.resume();
+          _sendPort.send(Message(cmd: Command.networkResumed, parameter: (attempt, true), stats: msg.stats));
+        } catch(error) {
+          MyLogger.warn('Network resume failed: $error');
+          _sendPort.send(Message(cmd: Command.networkResumed, parameter: (attempt, false), stats: msg.stats));
+        } finally {
+          _resuming = false;
+        }
+        break;
       case Command.terminate:
-        //TODO Terminate village
+        _village?.stop();
         _timer?.cancel();
         _sendPort.send(Message(cmd: Command.terminateOk, parameter: null, stats: msg.stats));
         break;
@@ -121,6 +140,7 @@ class VersionChainVillager {
         final param = msg.parameter as NewNodeDiscoveredParameter;
         _onNewNodeDiscovered(param.host, param.port, param.deviceId);
         break;
+      case Command.networkResumed:
       case Command.villageStarted:
       case Command.terminateOk:
       case Command.networkStatus:

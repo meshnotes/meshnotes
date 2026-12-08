@@ -12,6 +12,13 @@ import '../network/peer.dart';
 import 'overlay_api.dart';
 import 'overlay_controller.dart';
 
+class _OverlaySession {
+  final VillagerNode node;
+  bool accepted = false;
+  Timer? timeout;
+  _OverlaySession(this.node);
+}
+
 class VillageOverlay implements ApplicationController {
   static const __villageTimerInterval = 5000;
   static const logPrefix = '[Overlay]';
@@ -36,6 +43,10 @@ class VillageOverlay implements ApplicationController {
   OnNodeChangedCallbackType onNodeChanged;
 
   final bool allowSendingToPublicServer;
+  final Map<Peer, _OverlaySession> _sessions = {};
+  Timer? _villageTimer;
+  int _generation = 0;
+  bool _running = false;
 
   VillageOverlay({
     required this.userInfo,
@@ -66,15 +77,14 @@ class VillageOverlay implements ApplicationController {
   }
 
   Future<void> start() async {
-    if(__network != null) {
-      __network!.stop();
-    }
+    stop();
+    _running = true;
     InternetAddress localIp = InternetAddress.anyIPv4;
     __network = SOTPNetworkLayer(
       localIp: localIp,
       servicePort: _localPort,
-      connectOkCallback: _onConnected,
-      newConnectCallback: _onNewConnect,
+      connectOkCallback: _onNetworkLayerConnected,
+      newConnectCallback: _onNewFromNetworkLayerConnect,
       onDetected: _onDetected,
       deviceId: _deviceId,
       useMulticast: useMulticast,
@@ -83,11 +93,27 @@ class VillageOverlay implements ApplicationController {
     await _network.start();
     // Connect to upper nodes immediately
     _addConnectTasks(_villagers);
-    Timer.periodic(Duration(milliseconds: __villageTimerInterval), _villageTimerHandler);
+    _villageTimer = Timer.periodic(Duration(milliseconds: __villageTimerInterval), _villageTimerHandler);
   }
   void stop() {
-    _network.stop();
+    _running = false;
+    _generation++;
+    _villageTimer?.cancel();
+    for(final session in _sessions.values) {
+      session.timeout?.cancel();
+    }
+    _sessions.clear();
+    __network?.stop();
+    for(final node in _villagers) {
+      final status = node.getStatus();
+      if(status == VillagerStatus.contacting || status == VillagerStatus.keepInTouch) {
+        node.setLost();
+      }
+    }
   }
+
+  /// Rebind UDP/discovery after suspend or a network change and immediately reconnect known hosts and sponsors.
+  Future<void> resume() => start();
 
   void setNetworkEnvSimulator(NetworkEnvSimulator? networkEnvSimulator) {
     _networkEnvSimulator = networkEnvSimulator;
@@ -136,11 +162,6 @@ class VillageOverlay implements ApplicationController {
   @override
   void onData(VillagerNode node, String app, String type, String data) {
     MyLogger.debug('${logPrefix} Receive data($data) of app($app)/type($type) from node($node)');
-    switch(type) {
-      case overlayMessageTypeHello:
-        _handleHelloMessage(node, data);
-        break;
-    }
   }
 
   void newNodeDiscovered(String host, int port, String deviceId) {
@@ -176,10 +197,11 @@ class VillageOverlay implements ApplicationController {
   }
 
   void _addConnectTasks(List<VillagerNode> nodes) {
-    // _taskQueue.enqueueAllWithType(TaskType.connect, _villagers);
+    final generation = _generation;
+    final pending = nodes.toList();
     Future.delayed(Duration.zero, () {
-      // final tasks = _taskQueue.popAllWithType(TaskType.connect);
-      for(var v in nodes) {
+      if(!_running || generation != _generation) return;
+      for(var v in pending) {
         final status = v.getStatus();
         if(status == VillagerStatus.unknown || status == VillagerStatus.lostContact) {
           _tryToResolve(v);
@@ -189,14 +211,17 @@ class VillageOverlay implements ApplicationController {
       }
     });
   }
+
   void _addHelloTask(VillagerNode node) {
+    final peer = node.getPeer();
     Future.delayed(Duration.zero, () {
+      if(peer == null || node.getPeer() != peer || !_sessions.containsKey(peer)) return;
       MyLogger.debug('${logPrefix} Send hello message to new node');
       sendData(_appName, this, node, overlayMessageTypeHello, _introduceMyselfMessage());
     });
   }
 
-  void _onConnected(Peer _c) {
+  void _onNetworkLayerConnected(Peer _c) {
     VillagerNode? found;
     for(final node in _villagers) {
       if(node.getPeer() == _c) {
@@ -208,29 +233,30 @@ class VillageOverlay implements ApplicationController {
       _onConnect(found);
     }
   }
-  void _onNewConnect(Peer _c) {
-    var host = _c.ip.address;
-    var port = _c.port;
-    VillagerNode? node = _findVillageByIpAndPort(_c.ip, _c.port);
-    if(node != null) {
-      final oldPeer = node.getPeer();
-      // If already has a valid connection, do nothing
-      if(oldPeer != null && oldPeer.getStatus() == ConnectionStatus.established) {
+
+  void _onNewFromNetworkLayerConnect(Peer peer) {
+    for(final node in _villagers) {
+      if(node.getPeer() == peer) {
+        _onConnect(node); // The incoming half of a coalesced simultaneous outgoing handshake.
         return;
       }
-    } else { // No node found, create a new one
-      node = VillagerNode(host: host, port: port)
-        ..ip = _c.ip;
     }
-    // When run here, the node is either not in _villagers list or has an invalid connection. So update it
-    node.setPeer(_c);
-    _c
+    var node = _findVillageByIpAndPort(peer.ip, peer.port);
+    // When a remote app resumes, its old connection can still look established here. Rejecting the new one would block reconnection.
+    // Keep both for now; retire the old connection only if the new peer's Hello matches its public key and device ID.
+    if(node == null || node.getPeer()?.getStatus() == ConnectionStatus.established) {
+      node = VillagerNode(host: peer.ip.address, port: peer.port)..ip = peer.ip;
+      _villagers.add(node);
+    }
+    node.setPeer(peer);
+    final candidate = node;
+    peer
       ..setOnReceive((data) {
-        _onRawData(node!, data);
+        if(candidate.getPeer() != peer || !_sessions.containsKey(peer)) return;
+        _onRawData(candidate, data);
       })
       ..setOnDisconnect(_onDisconnect)
-      ..setOnConnectFail(_onConnectionFail);
-    _addIntoVillagersIfNotExists(node);
+      ..setOnConnectFail(_onNetworkLayerConnectionFail);
     _onConnect(node);
   }
   void _onDetected(String peerDeviceId, InternetAddress peerIp, int peerPort) {
@@ -248,13 +274,24 @@ class VillageOverlay implements ApplicationController {
     //   _tryToConnect(node);
     // });
   }
-  void _onConnect(VillagerNode _node) {
-    MyLogger.info('${logPrefix} New connection to address(${_node.ip}:${_node.port}), id=${_node.id}, say Hello');
-    _node.setConnected();
-    _addHelloTask(_node);
-    onNodeChanged(_node);
+  void _onConnect(VillagerNode node) {
+    final peer = node.getPeer()!;
+    if(_sessions.containsKey(peer)) return;
+    MyLogger.info('${logPrefix} New connection to address(${node.ip}:${node.port}), id=${node.id}, say Hello');
+    final session = _OverlaySession(node);
+    _sessions[peer] = session;
+    session.timeout = Timer(Duration(seconds: 15), () {
+      if(!session.accepted) {
+        peer.close(); // Normal disconnect keeps configured sponsors available for another attempt.
+      }
+    });
+    node.setConnecting();
+    _addHelloTask(node);
   }
-  void _onConnectionFail(Peer peer) {
+
+  void _onNetworkLayerConnectionFail(Peer peer) {
+    _sessions.remove(peer)?.timeout?.cancel();
+    if(!_running) return;
     MyLogger.info('${logPrefix} connection failed');
     for(var node in _villagers) {
       if(node.getPeer() != peer) continue;
@@ -265,11 +302,15 @@ class VillageOverlay implements ApplicationController {
         node.setUnknown();
         _villagers.remove(node);
       }
-      onNodeChanged(node);
+      if(node.isUpper || (node.id != '?' && node.publicKey.isNotEmpty)) {
+        onNodeChanged(node);
+      }
       break;
     }
   }
   void _onDisconnect(Peer peer) {
+    _sessions.remove(peer)?.timeout?.cancel();
+    if(!_running) return;
     MyLogger.info('${logPrefix} disconnected');
     for(var node in _villagers) {
       if(node.getPeer() != peer) continue;
@@ -280,21 +321,31 @@ class VillageOverlay implements ApplicationController {
         node.setLost();
         _villagers.remove(node);
       }
-      onNodeChanged(node);
+      if(node.isUpper || (node.id != '?' && node.publicKey.isNotEmpty)) {
+        onNodeChanged(node);
+      }
       break;
     }
   }
 
   void _onRawData(VillagerNode node, List<int> rawData) {
-    MyLogger.verbose('${logPrefix} Receive rawData: $rawData on node($node)');
-    final str = utf8.decode(rawData);
-    Map<String, dynamic> jsonMap = jsonDecode(str);
-    AppData appData = AppData.fromJson(jsonMap);
-
-    // Find the application that matches the key, and execute onData() callback
-    final appName = appData.app;
-    var app = _keyToApp[appName]?? _defaultApp;
-    app?.onData(node, appName, appData.type, appData.data);
+    final session = _sessions[node.getPeer()];
+    if(!_running || session == null || session.node != node) return;
+    try {
+      final appData = AppData.fromJson(jsonDecode(utf8.decode(rawData)));
+      if(appData.app == _appName && appData.type == overlayMessageTypeHello) {
+        _handleHelloMessage(node, appData.data);
+        return;
+      }
+      if(!session.accepted) return;
+      final appName = appData.app;
+      final app = _keyToApp[appName]?? _defaultApp;
+      app?.onData(node, appName, appData.type, appData.data);
+    } on FormatException catch(_) {
+      MyLogger.warn('$logPrefix Invalid overlay message');
+    } on TypeError catch(_) {
+      MyLogger.warn('$logPrefix Invalid overlay message fields');
+    }
   }
 
   void _checkSponsors() {
@@ -311,27 +362,33 @@ class VillageOverlay implements ApplicationController {
     // }
   }
   void _tryToResolve(VillagerNode node) {
+    final generation = _generation;
     MyLogger.info('${logPrefix} Try to resolve ${node.host}');
     InternetAddress.lookup(node.host).then((values) {
+      if(!_running || generation != _generation) return;
       if(values.length == 0) return;
       node.setResolved(values[0]);
       _addConnectTasks([node]);
       MyLogger.info('${logPrefix} Host(${node.host}) resolve to IP address(${node.ip?.address})');
     }).onError((error, stackTrace) {
+      if(!_running || generation != _generation) return;
       node.setResolveFailed();
     });
   }
   void _tryToConnect(VillagerNode node) {
+    if(!_running) return;
     MyLogger.info('${logPrefix} Try to connect to ${node.ip?.address}:${node.port}');
     final peerIp = node.ip!;
     final peerPort = node.port;
     node.setConnecting();
-    var peer = _network.connect(peerIp.address, peerPort,
+    Peer? peer;
+    peer = _network.connect(peerIp.address, peerPort,
       onReceive: (data) {
+        if(peer == null || node.getPeer() != peer || !_sessions.containsKey(peer)) return;
         _onRawData(node, data);
       },
       onDisconnect: _onDisconnect,
-      onConnectionFail: _onConnectionFail
+      onConnectionFail: _onNetworkLayerConnectionFail
     );
     if(peer != null) {
       node.setPeer(peer);
@@ -351,16 +408,51 @@ class VillageOverlay implements ApplicationController {
     _addConnectTasks(reconnectVillages);
   }
 
+  void _retireSession(Peer peer) {
+    final session = _sessions.remove(peer);
+    session?.timeout?.cancel();
+    if(session != null) {
+      _villagers.remove(session.node);
+    }
+    _network.connectionPool.removeConnection(peer);
+    peer
+      ..setOnReceive(null)
+      ..setOnDisconnect(null)
+      ..setOnConnectFail(null);
+    peer.controlQueue.clearAll();
+    peer.close();
+    if(session?.accepted == true) {
+      session!.node.setLost();
+      onNodeChanged(session.node);
+    }
+  }
+
   String _introduceMyselfMessage() {
     final hello = HelloMessage(_deviceId, userInfo.userName, userInfo.publicKey);
     return jsonEncode(hello);
   }
 
   void _handleHelloMessage(VillagerNode node, String msg) {
-    var hello = HelloMessage.fromJson(jsonDecode(msg));
+    final peer = node.getPeer();
+    final session = _sessions[peer];
+    if(peer == null || session == null || session.node != node || session.accepted) return;
+    final hello = HelloMessage.fromJson(jsonDecode(msg));
+    if(hello.deviceId.isEmpty || hello.publicKey.isEmpty) return;
+    final duplicates = _villagers.where((other) => other != node && other.id == hello.deviceId && other.publicKey == hello.publicKey).toList();
+    for(final old in duplicates) {
+      node.isUpper = node.isUpper || old.isUpper;
+      final oldPeer = old.getPeer();
+      if(oldPeer != null) {
+        _retireSession(oldPeer);
+      }
+      _villagers.remove(old);
+    }
+    session.accepted = true;
+    session.timeout?.cancel();
     node.id = hello.deviceId;
-    node.publicKey = hello.publicKey;
     node.name = hello.name;
+    node.publicKey = hello.publicKey;
+    node.setConnected();
     onNodeChanged(node);
   }
 

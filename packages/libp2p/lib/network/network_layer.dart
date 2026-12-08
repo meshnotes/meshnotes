@@ -144,6 +144,10 @@ class SOTPNetworkLayer {
     _traverseAndClose(connectionPool.getAllConnections());
     _traverseAndClose(incompletePool.getAllConnections());
     udp.close();
+    for(final socket in _broadcastSockets) {
+      socket.close();
+    }
+    _broadcastSockets.clear();
     _status = NetworkStatus.invalid;
   }
 
@@ -180,16 +184,13 @@ class SOTPNetworkLayer {
   /// 3. Set peer's connection status to establishing
   /// 4. Send connect_ack
   void _onConnect(InternetAddress peerIp, int peerPort, PacketConnect packet) {
-    final existing = connectionPool.getConnection(peerIp, peerPort);
-    if(existing != null) {
-      if(existing.getStatus() == ConnectionStatus.established && existing.getDestinationId() == packet.sourceConnectionId) {
+    for(final existing in connectionPool.getAllConnections()) {
+      if(existing.ip == peerIp && existing.port == peerPort && existing.getStatus() == ConnectionStatus.established &&
+          existing.getDestinationId() == packet.sourceConnectionId) {
         return; // Duplicate from the same session, including delayed simultaneous connect.
       }
-      // Retire the old session before notifying overlay or installing its replacement. Do not send bye to the new session.
-      connectionPool.removeConnection(existing);
-      existing.controlQueue.clearAll();
-      existing.onClose();
     }
+    // Keep transport sessions separate; overlay replaces the old peer when Hello identifies the same device.
     var peer = incompletePool.getConnection(peerIp, peerPort);
     if(peer != null && (peer.getStatus() != ConnectionStatus.establishing ||
         (peer.getDestinationId() != 0 && peer.getDestinationId() != packet.sourceConnectionId))) {
@@ -325,6 +326,10 @@ class SOTPNetworkLayer {
       for(var addr in interface.addresses) {
         try {
           var socket = await RawDatagramSocket.bind(addr, 0);
+          if(_status != NetworkStatus.running) {
+            socket.close();
+            return;
+          }
           socket.joinMulticast(InternetAddress(multicastGroup));
           socket.joinMulticast(InternetAddress(multicastGroup2));
           socket.multicastLoopback = false;
@@ -353,7 +358,10 @@ class SOTPNetworkLayer {
   }
 
   int _sendDelegate(Packet packet, InternetAddress ip, int port, {RawDatagramSocket? socket = null}) {
-    if(socket == null) socket = udp;
+    if(_status != NetworkStatus.running) return 0;
+    if(socket == null) {
+      socket = udp;
+    }
     return _networkCondition?.sendHook.call(socket, ip, port, packet)?? socket.send(packet.toBytes(), ip, port);
   }
 

@@ -247,8 +247,10 @@ class VillagerNode {
 
 enum VillagerStatus {
   unknown,
+  resolveFailed,
   resolved,
-  keepInTouch,
+  contacting,   // Connecting or waiting for the peer's Hello after transport connects.
+  keepInTouch,  // Overlay has accepted the peer's Hello.
   lostContact,
 }
 ```
@@ -325,6 +327,17 @@ class HelloMessage {
 }
 ```
 
+The current Hello payload contains `device_id`, `name` (the display name), and `public`. It declares identity; it does not prove key ownership. Overlay does not perform signature authentication or introduce another authentication layer. Existing business-message signature checks remain unchanged.
+
+**Session acceptance and replacement**
+
+- On receiving Hello, the new connection directly replaces existing sessions with the same **public key + device ID**, even when the endpoint changes. No signature proof is required. Different public keys or devices remain independent.
+- Retired sessions are removed from the connection pool and their callbacks are detached; stale data, failure, and disconnect callbacks cannot affect the replacement.
+- A different connection ID at the same IP + port starts a candidate without first closing the existing connection. Duplicate handshakes for the same session and simultaneous LAN handshakes reuse the existing transport session.
+- Hello identification has a 15-second deadline. A connection that never sends a valid Hello does not evict an identified session; configured sponsors remain retryable.
+
+Reference: `packages/libp2p/lib/overlay/overlay_msg.dart` and `overlay_layer.dart`.
+
 #### Health check
 
 ```dart
@@ -347,18 +360,7 @@ Configured sponsor nodes are upper nodes and reconnect after either an initial f
 so disconnecting them removes them instead of making the accepting peer reconnect back. Standalone relay servers likewise remove an active-connection entry whenever
 its node leaves `keepInTouch`, regardless of the specific failure status.
 
-```dart
-void _attemptReconnect(VillagerNode node) {
-  if (node.address != null && node.port != null) {
-    final peer = _networkLayer.connect(node.address!, node.port!);
-    if (peer != null) {
-      node.peer = peer;
-      node.status = VillagerStatus.keepInTouch;
-      _sendHello(node);
-    }
-  }
-}
-```
+Reconnect candidates stay `contacting` until Hello identifies their public key and device ID, then become `keepInTouch` without signature authentication. Mobile foreground recovery also rebinds UDP and restarts Bonjour, as described in [Platform-Specific](04-platform-specific.md#lifecycle-listener).
 
 ## Application Layer
 

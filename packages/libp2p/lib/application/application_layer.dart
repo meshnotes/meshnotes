@@ -36,6 +36,7 @@ class Village implements ApplicationController {
   _TimeCostStatistics _timeCostStatistics = _TimeCostStatistics();
   final Map<String, _QueryReplyRoute> _queryReplyRoutes = {};
   static const _queryReplyTimeout = Duration(minutes: 5);
+  Timer? _timer;
 
   // Villager properties
   // String _userId; // It seems this is not necessary
@@ -56,8 +57,26 @@ class Village implements ApplicationController {
   }
 
   Future<void> start() async {
+    _timer?.cancel();
     await _overlay.start();
-    Timer.periodic(Duration(milliseconds: 5000), _timerHandler);
+    _timer = Timer.periodic(Duration(milliseconds: 5000), _timerHandler);
+  }
+
+  Future<void> resume() {
+    for(final route in _queryReplyRoutes.values) {
+      route.timeout?.cancel();
+    }
+    _queryReplyRoutes.clear();
+    return _overlay.resume();
+  }
+
+  void stop() {
+    _timer?.cancel();
+    for(final route in _queryReplyRoutes.values) {
+      route.timeout?.cancel();
+    }
+    _queryReplyRoutes.clear();
+    _overlay.stop();
   }
 
   /// Handle the data received from lower layer

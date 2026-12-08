@@ -294,25 +294,14 @@ void updateEditingValue(TextEditingValue value) {
 
 #### Lifecycle listener
 
-```dart
-void initState() {
-  super.initState();
+Implemented in `lib/page/mesh_app.dart`, `lib/net/net_controller.dart`, and `lib/net/net_isolate.dart`.
 
-  if (Environment().isMobile()) {
-    AppLifecycleListener(
-      onStateChange: (state) {
-        if (state == AppLifecycleState.paused) {
-          // Save when backgrounded
-          controller.docManager.saveAll();
-        } else if (state == AppLifecycleState.resumed) {
-          // Refresh network when resumed
-          controller.network.checkStatus();
-        }
-      },
-    );
-  }
-}
-```
+- After a mobile `paused → resumed` transition, restore the UDP transport, immediately reconnect known peers/sponsors, and restart Bonjour advertising/discovery. A brief `inactive → resumed` transition (such as a notification shade) does not trigger a reconnect.
+- Concurrent resume requests share one operation. The isolate acknowledges transport restoration before Bonjour restarts; stale UI peer entries are cleared and cross-endpoint replacements are deduplicated by public key + device ID.
+- A pause stays pending until recovery succeeds for that pause. If another pause/resume occurs during recovery, the new attempt waits for the previous one; a late isolate reply cannot confirm a newer attempt.
+- Overlay shutdown marks only connecting or connected nodes as lost, so first startup and repeated stops do not increase idle nodes’ reconnect backoff.
+- Rebinding releases old transport/discovery timers and sockets. Hello identifies peers by public key + device ID and a new matching connection directly replaces the old one, without signature authentication; see [Network Protocol](03-network-protocol.md#hello-message). Peer display deduplication uses the same pair, not a display name.
+- Automated loopback tests cover reconnect and session replacement, not OS suspension itself. Home/lock-screen return, Wi-Fi changes, and App–App discovery still require real-device acceptance.
 
 ## Network Adaptation
 

@@ -19,7 +19,10 @@ class MeshApp extends StatefulWidget {
 }
 
 class _AppLifecyclePageState extends State<MeshApp> {
-  late final AppLifecycleListener _listener;
+  AppLifecycleListener? _listener;
+  bool _wasBackgrounded = false;
+  int _backgroundGeneration = 0;
+  Future<void> _pendingResume = Future.value();
   final stackPageKey = GlobalKey();
   bool _isFirstLoad = true;
 
@@ -38,7 +41,7 @@ class _AppLifecyclePageState extends State<MeshApp> {
 
   @override
   void dispose() {
-    _listener.dispose();
+    _listener?.dispose();
     super.dispose();
   }
 
@@ -109,19 +112,36 @@ class _AppLifecyclePageState extends State<MeshApp> {
   Future<void> _onStateChanged(AppLifecycleState state) async {
     switch (state) {
       case AppLifecycleState.detached:
-        MyLogger.info('detached');
+        MyLogger.info('_onStateChanged: detached');
         break;
       case AppLifecycleState.resumed:
-        MyLogger.info('resumed');
+        MyLogger.info('_onStateChanged: resumed');
+        if(_wasBackgrounded) {
+          // The user can reopen the app, then background it again while network recovery is still running.
+          // If that first recovery clears the second pause's flag, the next resume skips reconnection and the app can stay offline.
+          // Queue recoveries and let only a successful recovery for the latest pause clear the flag.
+          final generation = _backgroundGeneration;
+          _pendingResume = _pendingResume.then((_) async {
+            if(!mounted || !_wasBackgrounded || generation != _backgroundGeneration) return;
+            MyLogger.info('resuming network');
+            final restored = await Controller().network.resume();
+            if(restored && generation == _backgroundGeneration) {
+              _wasBackgrounded = false;
+            }
+          });
+          await _pendingResume;
+        }
         break;
       case AppLifecycleState.inactive:
-        MyLogger.info('inactive');
+        MyLogger.info('_onStateChanged: inactive');
         break;
       case AppLifecycleState.hidden:
-        MyLogger.info('hidden');
+        MyLogger.info('_onStateChanged: hidden');
         break;
       case AppLifecycleState.paused:
-        MyLogger.info('paused');
+        _backgroundGeneration++;
+        _wasBackgrounded = true;
+        MyLogger.info('_onStateChanged: paused');
         break;
     }
   }

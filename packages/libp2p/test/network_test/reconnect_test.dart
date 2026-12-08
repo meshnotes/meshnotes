@@ -76,7 +76,7 @@ void main() {
   });
 
   for(final status in [ConnectionStatus.established, ConnectionStatus.invalid, ConnectionStatus.shutdown]) {
-    test('new source ID replaces $status peer before cleanup', () async {
+    test('new source ID coexists with $status peer until overlay retirement', () async {
       final old = await establish(101);
       if(status == ConnectionStatus.invalid) old.setInvalid();
       if(status == ConnectionStatus.shutdown) old.setShutdown();
@@ -89,12 +89,12 @@ void main() {
       };
       final fresh = await establish(202);
       expect(fresh, isNot(same(old)));
-      expect(old.getStatus(), ConnectionStatus.shutdown);
-      expect(old.controlQueue.getAllPackets(), isEmpty);
-      expect(disconnected, status == ConnectionStatus.shutdown ? 0 : 1);
+      expect(old.getStatus(), status);
+      expect(server.connectionPool.getAllConnections(), [old, fresh]);
+      expect(disconnected, 0);
       expect(established, [old, fresh]);
-      old.onClose();
       server.connectionPool.removeConnection(old);
+      old.onClose();
       server.connectionPool.removeInvalidAndClosedConnections();
       server.incompletePool.removeInvalidAndClosedConnections();
       expect(server.connectionPool.getAllConnections(), [fresh]);
@@ -140,7 +140,7 @@ void main() {
         if(status == ConnectionStatus.shutdown) old.setShutdown();
         final fresh = await establish(101);
         expect(fresh, isNot(same(old)));
-        expect(old.getStatus(), ConnectionStatus.shutdown);
+        expect(old.getStatus(), completed ? status : ConnectionStatus.shutdown);
         expect(old.controlQueue.getAllPackets(), isEmpty);
         server.connectionPool.removeInvalidAndClosedConnections();
         server.incompletePool.removeInvalidAndClosedConnections();

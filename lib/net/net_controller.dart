@@ -31,6 +31,9 @@ class NetworkController {
   late int _servicePort;
   late String _deviceId;
   final _useBonjour = true;
+  Future<bool>? _resumeFuture;
+  int _resumeAttempt = 0;
+  Completer<bool>? _resumeResult;
 
   NetworkController(Isolate isolate, ReceivePort port): _isolate = isolate, _receivePort = port;
 
@@ -57,6 +60,48 @@ class NetworkController {
         }
       }
     });
+  }
+
+  Future<bool> resume() => _resumeFuture ??= _resume().whenComplete(() { _resumeFuture = null; });
+
+  Future<bool> _resume() async {
+    if(_networkStatus != NetworkStatus.running || _sendPort == null) return false;
+    final attempt = ++_resumeAttempt;
+    MyLogger.info('Restore network after background');
+    _nodes.clear();
+    CallbackRegistry.triggerPeerNodesChanged(_nodes);
+    final result = Completer<bool>();
+    _resumeResult = result;
+    try {
+      final discovery = _bonjourDiscovery;
+      final broadcast = _bonjourBroadcast;
+      _bonjourDiscovery = null;
+      _bonjourBroadcast = null;
+      try {
+        await discovery?.stop().timeout(const Duration(seconds: 5));
+      } catch(error) {
+        MyLogger.warn('Stop previous Bonjour discovery failed: $error');
+      }
+      try {
+        await broadcast?.stop().timeout(const Duration(seconds: 5));
+      } catch(error) {
+        MyLogger.warn('Stop previous Bonjour broadcast failed: $error');
+      }
+      _sendPort!.send(Message(cmd: Command.resumeNetwork, parameter: attempt, stats: TimeCostStatistics()));
+      if(!await result.future.timeout(const Duration(seconds: 20))) {
+        MyLogger.warn('Network resume did not complete');
+        return false;
+      }
+      if(_useBonjour) {
+        await _startBonjour();
+      }
+      return true;
+    } catch(error) {
+      MyLogger.warn('Network restore failed: $error');
+      return false;
+    } finally {
+      _resumeResult = null;
+    }
   }
 
   void startBonjour() {
@@ -211,6 +256,9 @@ class NetworkController {
   void _updateNodeList(List<NodeInfo> list) {
     for(final item in list) {
       final id = item.peer;
+      if(item.status == NodeStatus.inContact && item.publicKey.isNotEmpty && item.device != '?') {
+        _nodes.removeWhere((key, old) => key != id && old.publicKey == item.publicKey && old.device == item.device);
+      }
       _nodes[id] = item;
     }
     CallbackRegistry.triggerPeerNodesChanged(_nodes);
@@ -219,6 +267,7 @@ class NetworkController {
   void _onMessage(Message msg) {
     final controller = Controller();
     switch(msg.cmd) {
+      case Command.resumeNetwork:
       case Command.terminate:
       case Command.startVillage:
       case Command.newNodeDiscovered:
@@ -228,6 +277,13 @@ class NetworkController {
       case Command.sendVersions:
       case Command.sendApply: // 7) sendApply is handled in net_isolate
         // Do nothing, these parts are in net_isolate
+        break;
+      case Command.networkResumed:
+        final result = _resumeResult;
+        final (attempt, restored) = msg.parameter as (int, bool);
+        if(attempt == _resumeAttempt && result != null && !result.isCompleted) {
+          result.complete(restored);
+        }
         break;
       case Command.villageStarted: // Only start bonjour after village started
         startBonjour();

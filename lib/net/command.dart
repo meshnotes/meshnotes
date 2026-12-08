@@ -6,6 +6,8 @@ enum Command {
   terminateOk,
   startVillage,
   villageStarted,
+  resumeNetwork,
+  networkResumed,
   newNodeDiscovered,
   networkStatus,
   nodeStatus,
